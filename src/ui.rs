@@ -26,6 +26,8 @@ pub struct UiState {
     pub step_once: bool,
     pub uncapped: bool,
     pub tracking: bool,
+    slow_share: f32,        // recent share of frames that ended in the middle of a step
+    slow: bool,
     pub draw_walls: bool,
     pub open: [bool; 6],
     pub toast: Option<(String, Instant, bool)>,
@@ -62,7 +64,7 @@ fn log(ui: &mut Ui, v: &mut f32, r: std::ops::RangeInclusive<f32>, label: &str, 
 
 impl UiState {
     pub fn new(setup: Params) -> Self {
-        UiState { menu: true, count: setup.particles, setup, running: false, panel: true, paused: false, step_once: false, uncapped: false, tracking: false, draw_walls: false,
+        UiState { menu: true, count: setup.particles, setup, running: false, panel: true, paused: false, step_once: false, uncapped: false, tracking: false, slow_share: 0.0, slow: false, draw_walls: false,
             open: [true, true, true, false, false, false], toast: None, text: String::new(), image: None, cut: Cut::Flood, sens: 0.4, count_edit: false }
     }
     pub fn say(&mut self, s: impl Into<String>) { self.toast = Some((s.into(), Instant::now(), false)); }
@@ -77,6 +79,7 @@ impl UiState {
                 ui.label(RichText::new(format!("{} particles   {:.0} fps", group(i.st.alive), i.fps)).color(Color32::from_white_alpha(150)));
             });
         }
+        if !self.menu { self.notices(ui, p, i); }
         if let Some((s, t, bad)) = &self.toast {
             if t.elapsed().as_secs_f32() < if *bad { 9.0 } else { 4.0 } {
                 egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -28.0]).interactable(false).show(ui.ctx(), |ui| {
@@ -85,6 +88,28 @@ impl UiState {
             } else { self.toast = None; }
         }
         acts
+    }
+
+    /// Messages that come and go, drawn over the world so that they never move the controls.
+    fn notices(&mut self, ui: &mut Ui, p: &Params, i: &Info) {
+        // In slow motion every step still ends on some frame, so a single frame says little: look at the last second or so.
+        if !self.paused {
+            let dt = ui.input(|x| x.unstable_dt).min(0.1);
+            self.slow_share += (i.partial as u8 as f32 - self.slow_share) * (1.0 - (-dt).exp());
+            self.slow = self.slow_share > if self.slow { 0.03 } else { 0.25 };
+        }
+        let (amber, red) = (Color32::from_rgb(255, 210, 120), Color32::from_rgb(255, 150, 130));
+        let mut list = vec![];
+        if let Auto::Seek(k) = i.auto { list.push((amber, format!("Finding the maximum (try {})...", k + 1))); }
+        else {
+            if self.slow && !self.paused { list.push((amber, "Slow motion: too heavy for one step per frame".into())); }
+            if p.energy && i.st.alive == 0 { list.push((red, "Everything has died. Restart, or try gentler energy settings.".into())); }
+        }
+        if list.is_empty() { return; }
+        let at = if self.panel { [352.0, 10.0] } else { [10.0, 48.0] };
+        egui::Area::new(egui::Id::unique("notices")).fixed_pos(at).interactable(false).show(ui.ctx(), |ui| {
+            for (c, t) in list { egui::Frame::popup(ui.style()).show(ui, |ui| ui.add(egui::Label::new(RichText::new(t).color(c)).extend())); }
+        });
     }
 
     fn start_screen(&mut self, ui: &mut Ui, i: &Info, acts: &mut Vec<Act>) {
@@ -188,11 +213,7 @@ impl UiState {
             ui.label(RichText::new(group(i.st.alive)).size(24.0).strong());
             ui.label("particles");
         });
-        let slow = i.partial && !self.paused;
         ui.label(format!("{:.0} fps   {:.0} steps/s   {:.0} neighbours each", i.fps, i.sps, i.neighbours));
-        if let Auto::Seek(k) = i.auto { ui.colored_label(Color32::from_rgb(255, 210, 120), format!("Finding the maximum (try {})...", k + 1)); }
-        else if slow { ui.colored_label(Color32::from_rgb(255, 210, 120), "Too heavy for one step per frame: running in slow motion"); }
-        if p.energy && i.st.alive == 0 && !matches!(i.auto, Auto::Seek(_)) { ui.colored_label(Color32::from_rgb(255, 150, 130), "Everything has died. Restart, or try gentler energy settings."); }
         ui.horizontal(|ui| {
             if ui.button(if self.paused { "Resume" } else { "Pause" }).clicked() { self.paused = !self.paused; }
             if ui.add_enabled(self.paused, egui::Button::new("Step")).clicked() { self.step_once = true; }
@@ -226,8 +247,8 @@ impl UiState {
             if ui.button("Picture").clicked() { acts.push(Act::Shot); }
             if ui.button("Full screen").clicked() { acts.push(Act::Fullscreen); }
             if ui.button("Reset view").clicked() { acts.push(Act::Home); }
+            if ui.add_enabled(self.tracking, egui::Button::new("Stop following")).clicked() { self.tracking = false; }
         });
-        if self.tracking && ui.button("Stop following").clicked() { self.tracking = false; }
         egui::CollapsingHeader::new("Performance").show(ui, |ui| {
             egui::Grid::new("perf").num_columns(2).show(ui, |ui| {
                 let mut row = |a: &str, b: String| { ui.label(a); ui.label(b); ui.end_row(); };
