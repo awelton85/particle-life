@@ -1,0 +1,11 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Counts already-written particles [a, b) of state B into the grid (used when loading snapshots).
+layout(local_size_x = 64) in;
+void main() {
+    uint i = a + gl_GlobalInvocationID.x;
+    if (i >= b) return;
+    PT p = RPos(G.posB).v[i];
+    if ((p.x & 31u) != DEAD) atomicAdd(AU(G.counts).v[cellOf(p, G.nxt)], 1u);
+}

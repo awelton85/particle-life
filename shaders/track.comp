@@ -1,0 +1,69 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_atomic_int64 : require
+#include "common.glsl"
+// MODE 0: pick the particle closest to a view ray. MODE 1: centre of mass of the particles around a point.
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint MODE = 0;
+void main() {
+    AU64 best = AU64(G.state + 80ul);
+    if (MODE == 0) {
+        uint i = a + gl_GlobalInvocationID.x;
+        if (i >= b || i >= RU(G.state).v[0]) return;
+#ifdef D3
+        vec3 d = vec3(RPos(G.posA).v[i]) * INV32 * G.L - G.eye;
+        float t = dot(d, G.grav);
+        if (t <= 0.0) return;
+        float s = length(d - t * G.grav) / t + 0.002 * t / G.U;      // angular distance, preferring nearer ones
+        atomicMin(best.v[0], (uint64_t(floatBitsToUint(s)) << 32) | uint64_t(i));
+#endif
+        return;
+    }
+    if (gl_GlobalInvocationID.x != 0u) return;
+    vec3 at = G.eye;
+    AU O = AU(G.state + 64ul);
+    if (c == 1u) {
+        uint i = uint(best.v[0]);
+        if (i == ~0u) { O.v[3] = 0u; return; }
+#ifdef D3
+        at = vec3(RPos(G.posA).v[i]) * INV32 * G.L;
+#endif
+    }
+#ifdef D3
+    vec3 u = fract(at / G.L);
+    PT q = uvec3(min(u, vec3(0.99999994)) * 4294967296.0);
+    vec3 L = G.L;
+#else
+    vec2 u = fract(at.xy / G.L.xy);
+    PT q = uvec2(min(u, vec2(0.99999994)) * 4294967296.0);
+    vec2 L = G.L.xy;
+#endif
+    Grid g = G.cur;
+    ivec3 n = ivec3(g.w, g.h, g.d), cell = ivec3(mulhi(q.x, g.w), mulhi(q.y, g.h), 0);
+#ifdef D3
+    cell.z = int(mulhi(q.z, g.d));
+#endif
+    ivec3 k = min(ivec3(ceil(G.rmax * vec3(n) / G.L)), (n - 1) / 2);
+#ifndef D3
+    k.z = 0;
+#endif
+    VT sum = VT(0); float w = 0.0; uint seen = 0u;
+    for (int z = -k.z; z <= k.z; z++) for (int y = -k.y; y <= k.y; y++) for (int x = -k.x; x <= k.x; x++) {
+        ivec3 cc = (cell + ivec3(x, y, z) + n) % n;
+        uint ci = uint((cc.z * n.y + cc.y) * n.x + cc.x);
+        for (uint j = RU(G.offsets).v[ci]; j < RU(G.offsets).v[ci + 1] && seen < 60000u; j++, seen++) {
+            VT d = VT(IT(RPos(G.posA).v[j] - q)) * INV32 * L;
+            float e = max(0.0, 1.0 - dot(d, d) / (G.rmax * G.rmax));
+            sum += d * e; w += e;
+        }
+    }
+    if (w > 0.0) sum /= w;
+    O.v[0] = floatBitsToUint(at.x + sum.x);
+    O.v[1] = floatBitsToUint(at.y + sum.y);
+#ifdef D3
+    O.v[2] = floatBitsToUint(at.z + sum.z);
+#else
+    O.v[2] = 0u;
+#endif
+    O.v[3] = floatBitsToUint(w);
+}

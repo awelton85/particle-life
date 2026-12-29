@@ -1,0 +1,4 @@
+/target/
+/*.exe
+/last_settings.json
+*.plife

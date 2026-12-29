@@ -1,0 +1,125 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Creates particles [a, b) in state B and counts them. Also adds particles live (c=1).
+layout(local_size_x = 64) in;
+float act[64], act2[64];
+
+uint argmaxNet(vec2 q, uint nOut) {
+    RF W = RF(G.initData);
+    uint H = G.initK, p = 0;
+    if (G.initMode == 5u) {
+        for (uint h = 0; h < H; h++) {
+            float z = W.v[2*h] * q.x + W.v[2*h+1] * q.y + W.v[2*H + h];
+            uint k = h % 6u;
+            act[h] = k == 0u ? sin(z) : k == 1u ? cos(z) : k == 2u ? exp(-z*z) : k == 3u ? 1.0/(1.0+exp(-z)) : k == 4u ? abs(z) : z;
+        }
+        p = 3u * H;
+    } else {
+        float om = G.init0.x;
+        uint Lc = uint(G.init0.y);
+        for (uint h = 0; h < H; h++) act[h] = sin(om * (W.v[2*h] * q.x + W.v[2*h+1] * q.y + W.v[2*H + h]));
+        p = 3u * H;
+        for (uint l = 1; l < Lc; l++) {
+            for (uint h = 0; h < H; h++) {
+                float z = W.v[p + H*H + h];
+                for (uint j = 0; j < H; j++) z += W.v[p + j*H + h] * act[j];
+                act2[h] = sin(om * z);
+            }
+            for (uint h = 0; h < H; h++) act[h] = act2[h];
+            p += H*H + H;
+        }
+    }
+    float best = -1e30; uint bi = 0;
+    for (uint o = 0; o < nOut; o++) {
+        float z = W.v[p + H * nOut + o];
+        for (uint h = 0; h < H; h++) z += W.v[p + h*nOut + o] * act[h];
+        if (z > best) { best = z; bi = o; }
+    }
+    return bi;
+}
+
+void main() {
+    uint i = a + gl_GlobalInvocationID.x;
+    if (i >= b) return;
+    rngState = pcg(pcg(i) ^ G.seed);
+    vec3 L = G.L / G.U;                       // unit world, height 1
+    uint nt = G.firstE;
+    uint mode = c == 1u ? 0u : G.initMode;       // particles added to a running simulation are spread evenly
+    uint type = min(uint(rnd() * float(nt)), nt - 1u);
+    vec3 u = vec3(rnd(), rnd(), rnd());        // fractions of the world
+    uint env = uint(G.env1.w);
+    bool remap = true;
+    vec2 ctr = 0.5 * L.xy;
+    if (env == 1u) ctr = L.xy * vec2(0.1, 0.5);
+    if (env == 2u) ctr = L.xy * vec2(0.5, 0.75);
+    if (env == 7u) ctr = L.xy * vec2(0.5, 5.0 / 6.0);
+    if (env == 4u) ctr = vec2(0.25, 0.5);
+    float energy = G.eInit;
+#ifdef ENERGY
+    if (rnd() < G.eFrac && G.ntypes > nt) {
+        type = nt + min(uint(rnd() * float(G.ntypes - nt)), G.ntypes - nt - 1u);
+        energy = 1e10; mode = 0u; remap = false;
+    }
+#endif
+    float mn = min(L.x, L.y);
+    if (mode == 1u) {
+        vec2 g = gauss2() * G.init0.x * mn;
+        u.xy = (ctr + g) / L.xy;
+#ifdef D3
+        u.z = 0.5 + gauss2().x * G.init0.x * mn / L.z;
+#endif
+        remap = false;
+    } else if (mode == 2u) {
+        float an = rnd() * 6.28318530718, r = (G.init0.x + (rnd() - 0.5) * G.init0.y) * mn;
+        u.xy = (ctr + r * vec2(cos(an), sin(an))) / L.xy;
+#ifdef D3
+        u.z = 0.5 + (rnd() - 0.5) * G.init0.y * mn / L.z;
+#endif
+        remap = false;
+    } else if (mode == 3u) {
+        float bw = L.x / float(nt), bs = min(bw, L.y);
+        u.x = (float(type) + u.x) / float(nt);
+        u.y = 0.5 + (u.y - 0.5) * bs / L.y;
+    } else if (mode == 4u) {
+        uint k = min(uint(rnd() * float(G.initK)), G.initK - 1u);
+        vec4 cl = RV4(G.initData).v[k];
+        u.xy = cl.xy + gauss2() * cl.zw;
+        type = k % nt;
+    } else if (mode == 5u || mode == 6u) {
+        type = argmaxNet(u.xy * 2.0 - 1.0, nt) % nt;
+    } else if (mode == 7u) {                    // image or text: packed foreground pixels
+        uint k = min(uint(rnd() * float(G.initK)), G.initK - 1u);
+        uint px = RU(G.initData).v[k];
+        u.xy = (vec2(px & 0x1FFFu, (px >> 13) & 0x1FFFu) + u.xy) * G.init0.xy;
+        u.xy = 0.5 + (u.xy - 0.5) * G.init0.zw;          // keep the picture's proportions
+        uint t = px >> 26;
+        if (t < 32u) type = t % nt;
+        remap = false;
+    }
+    if (remap && env != 0u) {
+        if (env == 1u) u.x *= 0.2;
+        else if (env == 3u || env == 5u) {
+            float an = u.x * 6.28318530718, r = sqrt(u.y) * (env == 3u ? G.env0.z : G.env0.z);
+            u.xy = 0.5 + r * vec2(cos(an), sin(an)) / L.xy;
+        } else if (env == 4u) u.x = (0.01 + u.x * 0.48) / L.x;
+        else if (env == 2u) u.y = 0.5 + u.y * 0.5;
+        else if (env == 7u) u.y = (2.0 + u.y) / 3.0;
+    }
+    if ((G.flags & 1u) != 0u) u = fract(u); else u = clamp(u, vec3(0), vec3(0.9999999));
+    uvec3 q = uvec3(min(u, vec3(0.99999994)) * 4294967296.0);
+    // f32 only carries 24 bits: fill in the rest so particles don't start on a lattice
+    q = (q & ~511u) | (uvec3(pcg(rngState), pcg(rngState + 1u), pcg(rngState + 2u)) & 511u);
+    PT p;
+    p.x = (q.x & ~31u) | type;
+    p.y = q.y | 31u;
+#ifdef D3
+    p.z = q.z;
+#endif
+    WPos(G.posB).v[i] = p;
+    WVel(G.velB).v[i] = VT(0);
+#ifdef ENERGY
+    WF(G.enB).v[i] = energy;
+#endif
+    atomicAdd(AU(G.counts).v[cellOf(p, G.nxt)], 1u);
+}

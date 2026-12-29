@@ -1,0 +1,86 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_atomic_int64 : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+// Culls every particle. Sub-pixel ones are splatted here with one 64-bit atomic (3x21-bit RGB);
+// larger ones are appended to a list and drawn as quads.
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const bool BILINEAR = true;
+layout(constant_id = 1) const bool DEPTH = false;       // 3D opaque: nearest particle wins
+
+void put(ivec2 q, vec3 col, float w) {
+    if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, ivec2(G.res)))) return;
+    uvec3 e = uvec3(col * w * G.Q + rnd());             // dithered rounding keeps faint particles unbiased
+    uint64_t v = uint64_t(e.r) | (uint64_t(e.g) << 21) | (uint64_t(e.b) << 42);
+    if (v != 0ul) atomicAdd(AU64(G.splat).v[uint(q.y) * G.res.x + uint(q.x)], v);
+}
+
+void main() {
+    uint i = a + gl_GlobalInvocationID.x;
+    bool big = false;
+    if (i < b && i < RU(G.state).v[0]) {
+        PT p = RPos(G.posA).v[i];
+        uint t = p.x & 31u;
+        bool food = t >= G.firstE;
+        vec3 clip; float rpx;
+        bool vis;
+#ifdef D3
+        vec4 h = G.vp * vec4(vec3(p) * INV32 * G.L, 1.0);
+        vis = h.w > 1e-4;
+        clip = h.xyz / h.w;
+        rpx = G.psize * G.pxPerUnit / h.w;
+        vis = vis && clip.z > 0.0;
+#else
+        clip = vec3(viewRel(p) * G.scale, 0);
+        rpx = G.psize * G.pxPerUnit;
+        vis = true;
+#endif
+        if (food) rpx = max(rpx * 3.0, G.minPx);
+        vec2 m = 1.0 + 2.0 * rpx / vec2(G.res);
+        vis = vis && all(lessThan(abs(clip.xy), m));
+        if (vis) {
+            if (rpx >= G.minPx) big = true;
+            else {
+                rngState = pcg(i);
+                vec3 col = RV4(G.colors).v[t].rgb;
+                float iso = (G.flags & 8u) != 0u ? float(p.y & 31u) / 31.0 : 1.0;
+                vec2 px = (clip.xy * 0.5 + 0.5) * vec2(G.res);
+#ifdef D3
+                float fog = exp(-max(h.w - G.worldPx.y, 0.0) * G.areaMul);
+#else
+                const float fog = 1.0;
+#endif
+                if (DEPTH) {
+                    ivec2 q = ivec2(px);
+                    if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, ivec2(G.res)))) {
+                        float cov = clamp(3.14159 * rpx * rpx, 0.0, 1.0);
+                        if (rnd() < max(cov, 0.02))
+                            atomicMin(AU64(G.splat).v[uint(q.y) * G.res.x + uint(q.x)],
+                                (uint64_t(floatBitsToUint(clip.z)) << 32) | uint64_t(packUnorm4x8(vec4(mix(G.bg.rgb, col * mix(0.35, 1.0, iso), fog), 1))));
+                    }
+                } else {
+#ifdef D3
+                    iso *= (rpx * rpx) / (G.minPx * G.minPx);
+#endif
+                    if (BILINEAR) {
+                        vec2 f = px - 0.5; ivec2 q = ivec2(floor(f)); f -= vec2(q);
+                        put(q, col, iso * (1 - f.x) * (1 - f.y));
+                        put(q + ivec2(1, 0), col, iso * f.x * (1 - f.y));
+                        put(q + ivec2(0, 1), col, iso * (1 - f.x) * f.y);
+                        put(q + ivec2(1, 1), col, iso * f.x * f.y);
+                    } else put(ivec2(floor(px)), col, iso);
+                }
+            }
+        }
+    }
+    uvec4 bal = subgroupBallot(big);
+    uint cnt = subgroupBallotBitCount(bal);
+    if (cnt > 0u) {
+        uint base = 0u;
+        if (subgroupElect()) base = atomicAdd(AU(G.drawArgs).v[0], cnt * 6u) / 6u;
+        base = subgroupBroadcastFirst(base);
+        if (big) AU(G.visible).v[base + subgroupBallotExclusiveBitCount(bal)] = i;
+    }
+}

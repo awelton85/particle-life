@@ -1,0 +1,37 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Predicts force cost: candidate pairs per bucket of consecutive particles, for the CPU scheduler.
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const int S = 2;
+void main() {
+    uint cell = a + gl_GlobalInvocationID.x;
+    Grid g = G.nxt;
+    if (cell >= g.m) return;
+    RU O = RU(G.offsets);
+    uint s = O.v[cell], e = O.v[cell + 1];
+    if (s == e) return;
+    int W = int(g.w), H = int(g.h);
+    int x = int(cell % g.w), y = int((cell / g.w) % g.h);
+    int lo = max(x - S, 0), hi = min(x + S, W - 1);
+    uint cand = 0;
+#ifdef D3
+    int D = int(g.d), z = int(cell / (g.w * g.h));
+    for (int dz = -S; dz <= S; dz++) {
+        int zz = (z + dz + D) % D;
+#else
+    { const int zz = 0;
+#endif
+        for (int dy = -S; dy <= S; dy++) {
+            uint base = uint((zz * H + (y + dy + H) % H) * W);
+            cand += O.v[base + hi + 1] - O.v[base + lo];
+        }
+    }
+    float per = float(cand) * (1.0 / 64.0);
+    uint bk = G.bucket;
+    while (s < e) {
+        uint i = s / bk, stop = min(e, (i + 1u) * bk);
+        atomicAdd(AU(G.work).v[min(i, 1023u)], uint(min(per * float(stop - s), 4e9)) + 1u);
+        s = stop;
+    }
+}

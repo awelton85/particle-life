@@ -1,0 +1,265 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#include "common.glsl"
+// One pass does it all for a particle: exact pair forces, integration, energy, walls,
+// and counting into next step's grid. Reads sorted state A, writes B.
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const int S = 2;          // cells per interaction radius
+layout(constant_id = 1) const uint ENV = 0;
+layout(constant_id = 2) const bool WRAP = true;
+layout(constant_id = 3) const bool WALLS = false;
+layout(constant_id = 4) const bool NOISE = false;
+layout(constant_id = 5) const bool MOUSE = false;
+
+RPos P;
+RF M;
+PT pi;
+VT sc;
+VT F;
+float nb, eGain, mid, kk, ib;
+uint row, firstE;
+float etr2n;
+
+void pairs(uint j, uint e) {
+    for (; j < e; j++) {
+        PT q = P.v[j];
+        VT d = VT(IT(q - pi)) * sc;                    // in units of rmax
+        float d2 = dot(d, d) + 1e-12;                   // epsilon zeroes self-interaction
+        float inv = inversesqrt(d2);
+        float dist = d2 * inv;
+        uint tj = q.x & 31u;
+        float a = M.v[row + tj];
+        // Same three-region law as the original, without branches: the attraction tent is
+        // zero below beta and beyond rmax, the repulsion ramp is zero above beta.
+        float tent = clamp(fma(-abs(dist - mid), kk, 1.0), 0.0, 1.0);
+        float rep = min(fma(dist, ib, -1.0), 0.0);
+        F += d * (fma(a, tent, rep) * inv);
+        nb += d2 < 1.0 ? 1.0 : 0.0;
+#ifdef ENERGY
+        eGain += (tj >= firstE && d2 <= etr2n) ? 1.0 : 0.0;
+#endif
+    }
+}
+
+float envRate(vec2 p) {     // p in unit-world coordinates (height = 1)
+    vec2 L = G.L.xy / G.U;
+    vec4 e = G.env0;
+    if (ENV == 1) return mix(e.x, e.y, p.x / L.x);
+    if (ENV == 2) return (e.y > 0 && p.x >= L.x * (1 - e.y) && p.y > 0.5 * L.y) ? e.x : 0.0;
+    if (ENV == 3) {
+        float dist = distance(p, 0.5 * L);
+        if (dist <= e.z) return 0.0;
+        int ring = int((-1.0 + sqrt(1.0 + 8.0 * (dist - e.z) / e.w)) * 0.5);
+        int nr = int(G.env1.x);
+        if (ring < nr) return float(ring / 2 + 1) * ((ring & 1) == 0 ? e.y : e.x);
+        int last = nr - 1 - (nr % 2);
+        return e.x * float(2 * (last / 2 + 1));
+    }
+    if (ENV == 4) return p.x >= e.y ? e.x : 0.0;
+    if (ENV == 5) return distance(p, 0.5 * L) >= e.y ? e.x : 0.0;
+    if (ENV == 6) return p.x < 0.5 * L.x ? -e.y : e.x;
+    if (ENV == 7) {
+        float nx = abs(p.x / L.x - 0.5);
+        float crit = 0.02 + 0.48 * pow(0.2, 2.5);
+        if (nx > crit) return p.y < (2.0 / 3.0) * L.y * pow((nx - 0.02) / 0.48, 0.25) ? -e.y : 0.0;
+        return p.y < 0.2 * L.y ? -e.y : 0.0;
+    }
+    return 0.0;
+}
+
+#ifndef D3
+bool collide(inout vec2 p, inout vec2 v) {
+    uint g = G.wallG;
+    vec2 u = p / G.L.xy;
+    uvec2 c = min(uvec2(max(u, vec2(0)) * float(g)), uvec2(g - 1));
+    uint cell = c.y * g + c.x;
+    uint a = RU(G.wallOff).v[cell], b = RU(G.wallOff).v[cell + 1];
+    bool hit = false;
+    float tol = G.wallTol;
+    for (; a < b; a++) {
+        uint wi = RU(G.wallIdx).v[a];
+        vec4 w0 = RV4(G.walls).v[wi * 2], w1 = RV4(G.walls).v[wi * 2 + 1];
+        if (w1.w < 0.5) {
+            vec2 s = w0.xy * G.U, l = w0.zw * G.U - s;
+            float t = clamp(dot(p - s, l) / max(dot(l, l), 1e-10), 0.0, 1.0);
+            vec2 cp = s + l * t, dv = p - cp;
+            float dist = length(dv);
+            if (dist < tol && dist > 1e-10) {
+                vec2 nrm = dv / dist;
+                p = cp + nrm * tol;
+                float vn = dot(v, nrm);
+                if (vn < 0) v -= 2.0 * vn * nrm;
+                hit = true;
+            }
+        } else {
+            vec2 to = p - w0.xy * G.U;
+            float dc = length(to), rad = w0.z * G.U;
+            if (dc < 1e-10 || abs(dc - rad) >= tol) continue;
+            float ang = atan(to.y, to.x);
+            if (ang < w1.x) ang += 6.28318530718;
+            if (ang < w1.x || ang > w1.y) continue;
+            vec2 rd = to / dc;
+            float side = dc < rad ? -1.0 : 1.0;
+            p = w0.xy * G.U + rd * (rad + side * tol);
+            float vr = dot(v, rd);
+            if (vr * side < 0) v -= 2.0 * vr * rd;
+            hit = true;
+        }
+    }
+    return hit;
+}
+#endif
+
+uint advance(uint x, inout float v, float L) {
+    float s = clamp(v * G.dt / L, -0.25, 0.25);
+    int q = int(roundEven(s * 134217728.0)) * 32;        // 2^27 steps, low 5 bits untouched
+    uint nx = x + uint(q);
+    if (!WRAP) {
+        if ((q < 0 && nx > x) || (q > 0 && nx < x)) {
+            nx = (q > 0 && nx < 32u) ? 0xFFFFFFE0u : 0u - nx;
+            v = -v;
+        }
+    }
+    return nx & ~31u;
+}
+
+void main() {
+    uint i = a + gl_GlobalInvocationID.x;
+    if (i >= b || i >= RU(G.state).v[0]) return;
+
+    if (G.killCount > 0u && i % G.killMod == G.killPhase && i / G.killMod < G.killCount) {
+        PT dead = PT(0); dead.x = DEAD;
+        WPos(G.posB).v[i] = dead;
+        return;
+    }
+
+    P = RPos(G.posA);
+    M = RF(G.matrix);
+    pi = P.v[i];
+    uint ti = pi.x & 31u;
+    row = ti * 32u;
+    firstE = G.firstE;
+    etr2n = G.eTr2 / (G.rmax * G.rmax);
+    float bn = G.beta / G.rmax;
+    mid = 0.5 * (1.0 + bn); kk = 2.0 / (1.0 - bn); ib = 1.0 / bn;
+    Grid g = G.cur;
+#ifdef D3
+    sc = G.L * (INV32 / G.rmax);
+    vec3 cs = G.L / (vec3(g.w, g.h, g.d) * G.rmax);      // cell size in units of rmax
+#else
+    sc = G.L.xy * (INV32 / G.rmax);
+    vec2 cs = G.L.xy / (vec2(g.w, g.h) * G.rmax);
+#endif
+    F = VT(0); nb = 0.0; eGain = 0.0;
+
+    uint cx, cy, lx, ly;
+    umulExtended(pi.x, g.w, cx, lx);
+    umulExtended(pi.y, g.h, cy, ly);
+    float fx = float(lx) * INV32, fy = float(ly) * INV32;
+    RU O = RU(G.offsets);
+    int W = int(g.w), H = int(g.h);
+
+#ifdef D3
+    uint cz, lz;
+    umulExtended(pi.z, g.d, cz, lz);
+    float fz = float(lz) * INV32;
+    int D = int(g.d);
+    for (int dz = -S; dz <= S; dz++) {
+        float oz = dz == 0 ? 0.0 : (dz > 0 ? float(dz) - fz : fz - float(dz + 1)) * cs.z;
+        float rz = 1.0 - oz * oz;
+        if (rz <= 0.0) continue;
+        int z = int(cz) + dz;
+        if (WRAP) z += z < 0 ? D : (z >= D ? -D : 0);
+        else if (z < 0 || z >= D) continue;
+#else
+    {
+        const float rz = 1.0;
+        const int z = 0;
+#endif
+        for (int dy = -S; dy <= S; dy++) {
+            // Clip this row of cells to the interaction circle.
+            float oy = dy == 0 ? 0.0 : (dy > 0 ? float(dy) - fy : fy - float(dy + 1)) * cs.y;
+            float ry = rz - oy * oy;
+            if (ry <= 0.0) continue;
+            int y = int(cy) + dy;
+            if (WRAP) y += y < 0 ? H : (y >= H ? -H : 0);
+            else if (y < 0 || y >= H) continue;
+            float hw = sqrt(ry) / cs.x + 1e-4;
+            int lo = int(cx) + int(floor(fx - hw));
+            int hi = int(cx) + int(floor(fx + hw));
+            uint base = uint((z * H + y) * W);
+            int lo1 = max(lo, 0), hi1 = min(hi, W - 1);
+            pairs(O.v[base + lo1], O.v[base + hi1 + 1]);
+            if (WRAP) {
+                if (lo < 0) pairs(O.v[base + lo + W], O.v[base + W]);
+                else if (hi >= W) pairs(O.v[base], O.v[base + hi - W + 1]);
+            }
+        }
+    }
+
+    VT v = RVel(G.velA).v[i] + F * (G.dt * G.fscale);
+#ifndef D3
+    vec2 pw = vec2(pi) * INV32 * G.L.xy;
+    if (MOUSE) {
+        vec2 md = pw - G.mouse;
+        if (WRAP) md -= G.L.xy * round(md / G.L.xy);
+        v += G.mouseV * (G.mouseF * exp(-dot(md, md) / (G.mouseR * G.mouseR + 1e-10)));
+    }
+#endif
+#ifdef D3
+    v += G.grav * G.dt;
+#else
+    v += G.grav.xy * G.dt;
+#endif
+    v *= G.fric;
+    if (NOISE) {
+        rngState = pcg(i ^ G.seed);
+#ifdef D3
+        v += vec3(gauss2(), gauss2().x) * G.noise;
+#else
+        v += gauss2() * G.noise;
+#endif
+    }
+
+    PT np;
+    np.x = advance(pi.x, v.x, G.L.x);
+    np.y = advance(pi.y, v.y, G.L.y);
+#ifdef D3
+    np.z = advance(pi.z, v.z, G.L.z);
+#endif
+
+#ifdef ENERGY
+    float en = RF(G.enA).v[i];
+    if (ti < firstE) {
+        en += eGain * G.eTr * G.dt;
+        float ch = G.eRate * G.dt;
+#ifndef D3
+        ch += envRate(vec2(np) * INV32 * G.L.xy / G.U) * G.dt;
+#endif
+        en += ch;
+        if (en <= G.eThr && ch < -1e-10) {
+            PT dead = PT(0); dead.x = DEAD;
+            WPos(G.posB).v[i] = dead;
+            return;
+        }
+    }
+    WF(G.enB).v[i] = en;
+#endif
+
+#ifndef D3
+    if (WALLS) {
+        vec2 p = vec2(np) * INV32 * G.L.xy;
+        if (collide(p, v)) {
+            vec2 u = p / G.L.xy;
+            u = WRAP ? fract(u) : clamp(u, 0.0, 0.9999999);
+            np = uvec2(min(u, vec2(0.99999994)) * 4294967296.0) & ~31u;
+        }
+    }
+#endif
+    np.x |= ti;
+    np.y |= uint(clamp((nb - 1.0) * G.isoInv, 0.0, 1.0) * 31.0 + 0.5);
+    WPos(G.posB).v[i] = np;
+    WVel(G.velB).v[i] = v;
+    atomicAdd(AU(G.counts).v[cellOf(np, G.nxt)], 1u);
+}

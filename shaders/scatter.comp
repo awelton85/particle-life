@@ -1,0 +1,18 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Counting-sort scatter B -> A. Counters are decremented back to zero, so they never need clearing.
+layout(local_size_x = 64) in;
+void main() {
+    uint i = a + gl_GlobalInvocationID.x;
+    if (i >= b || (c == 1u && i >= RU(G.state).v[1])) return;
+    PT p = RPos(G.posB).v[i];
+    if ((p.x & 31u) == DEAD) return;
+    uint cell = cellOf(p, G.nxt);
+    uint s = RU(G.offsets).v[cell] + atomicAdd(AU(G.counts).v[cell], uint(-1)) - 1u;
+    WPos(G.posA).v[s] = p;
+    WVel(G.velA).v[s] = RVel(G.velB).v[i];
+#ifdef ENERGY
+    WF(G.enA).v[s] = RF(G.enB).v[i];
+#endif
+}

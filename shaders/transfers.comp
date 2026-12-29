@@ -1,0 +1,32 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Lines from food particles to the visible particles they feed (2D, zoomed in).
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const int S = 2;
+void main() {
+    uint k = gl_GlobalInvocationID.x;
+    AU D = AU(G.drawArgs);
+    if (k * 6u >= D.v[0] || k >= a) return;
+#ifndef D3
+    uint i = RU(G.visible).v[k];
+    uvec2 p = RPos(G.posA).v[i];
+    if ((p.x & 31u) >= G.firstE) return;
+    Grid g = G.cur;
+    int W = int(g.w), H = int(g.h), cx = int(mulhi(p.x, g.w)), cy = int(mulhi(p.y, g.h));
+    for (int dy = -S; dy <= S; dy++) for (int dx = -S; dx <= S; dx++) {
+        int y = (cy + dy + H) % H, x = (cx + dx + W) % W;
+        uint cell = uint(y * W + x);
+        for (uint j = RU(G.offsets).v[cell]; j < RU(G.offsets).v[cell + 1]; j++) {
+            uvec2 q = RPos(G.posA).v[j];
+            if ((q.x & 31u) < G.firstE) continue;
+            vec2 dv = vec2(ivec2(q - p)) * INV32 * G.L.xy;
+            if (dot(dv, dv) > G.eTr2) continue;
+            uint s = atomicAdd(D.v[8], 2u) / 2u;
+            if (s >= 262144u) { atomicMin(D.v[8], 524288u); return; }
+            vec2 pw = vec2(p) * INV32 * G.L.xy;
+            WV4(G.transfers).v[s] = vec4(pw + dv, pw);
+        }
+    }
+#endif
+}
