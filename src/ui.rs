@@ -83,6 +83,7 @@ impl UiState {
         if let Some((s, t, bad)) = &self.toast {
             if t.elapsed().as_secs_f32() < if *bad { 9.0 } else { 4.0 } {
                 egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -28.0]).interactable(false).show(ui.ctx(), |ui| {
+                    ui.set_max_width((ui.ctx().content_rect().width() - 80.0).min(900.0));   // otherwise it stays as narrow as the last message
                     egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(RichText::new(s).size(15.0).color(if *bad { Color32::from_rgb(255, 150, 130) } else { Color32::WHITE })));
                 });
             } else { self.toast = None; }

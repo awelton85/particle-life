@@ -46,7 +46,7 @@ layout(buffer_reference, scalar) readonly restrict buffer Globals {
     uint n, seed, ntypes, firstE;
     uint killMod, killPhase, killCount, bucket;
     float eRate, eThr, eInit, eTr;
-    float eTr2, wallTol, eFrac, _p1;
+    float eTr2, wallTol, eFrac, wallReach;
     uint wallG, wallCount, initMode, initK;
     vec4 env0, env1;
     vec4 init0;

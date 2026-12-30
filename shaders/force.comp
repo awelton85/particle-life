@@ -69,45 +69,102 @@ float envRate(vec2 p) {     // p in unit-world coordinates (height = 1)
 }
 
 #ifndef D3
-bool collide(inout vec2 p, inout vec2 v) {
+// Walls are solid: a particle stays on the side it came from, however far one step carries it.
+struct Wall { bool arc; vec2 s, l; float rad, a0, a1; };       // s = start of a line or centre of an arc
+Wall wallAt(uint k) {
+    uint wi = RU(G.wallIdx).v[k];
+    vec4 w0 = RV4(G.walls).v[wi * 2], w1 = RV4(G.walls).v[wi * 2 + 1];
+    return Wall(w1.w >= 0.5, w0.xy * G.U, (w0.zw - w0.xy) * G.U, w0.z * G.U, w1.x, w1.y);
+}
+bool inArc(Wall w, vec2 to, float slack) {
+    float ang = atan(to.y, to.x);
+    if (ang < w.a0 - slack) ang += 6.28318530718;
+    return ang >= w.a0 - slack && ang <= w.a1 + slack;
+}
+// Does the path a -> b cross the middle of the wall? `at` is where. Ends reach a little further, so that joints are tight.
+bool crosses(Wall w, vec2 a, vec2 b, out vec2 at) {
+    vec2 d = b - a;
+    float slack = 0.05 * G.wallTol;
+    at = a;
+    if (!w.arc) {
+        vec2 n = vec2(-w.l.y, w.l.x);
+        float s0 = dot(a - w.s, n), s1 = dot(b - w.s, n);
+        if ((s0 > 0.0) == (s1 > 0.0)) return false;
+        at = a + d * clamp(s0 / (s0 - s1), 0.0, 1.0);
+        float ll = max(dot(w.l, w.l), 1e-10), t = dot(at - w.s, w.l) / ll, e = slack / sqrt(ll);
+        return t >= -e && t <= 1.0 + e;
+    }
+    vec2 o = a - w.s;
+    float A = dot(d, d), B = dot(o, d), C = (length(o) - w.rad) * (length(o) + w.rad), D = B * B - A * C;
+    if (D <= 0.0 || A < 1e-20) return false;
+    D = sqrt(D);
+    float q = -(B + (B >= 0.0 ? D : -D)), t0 = q / A, t1 = q == 0.0 ? 0.0 : C / q;
+    if (t0 > t1) { float x = t0; t0 = t1; t1 = x; }
+    float sl = slack / max(w.rad, 1e-6);
+    if (t0 >= 0.0 && t0 <= 1.0 && inArc(w, o + d * t0, sl)) { at = a + d * t0; return true; }
+    if (t1 >= 0.0 && t1 <= 1.0 && inArc(w, o + d * t1, sl)) { at = a + d * t1; return true; }
+    return false;
+}
+// Moves p, which was reached from p0, out of any wall. The path must be no longer than G.wallReach.
+bool collide(vec2 p0, inout vec2 p, inout vec2 v) {
     uint g = G.wallG;
-    vec2 u = p / G.L.xy;
-    uvec2 c = min(uvec2(max(u, vec2(0)) * float(g)), uvec2(g - 1));
+    uvec2 c = min(uvec2(max(p0 / G.L.xy, vec2(0)) * float(g)), uvec2(g - 1));
     uint cell = c.y * g + c.x;
     uint a = RU(G.wallOff).v[cell], b = RU(G.wallOff).v[cell + 1];
     bool hit = false;
     float tol = G.wallTol;
-    for (; a < b; a++) {
-        uint wi = RU(G.wallIdx).v[a];
-        vec4 w0 = RV4(G.walls).v[wi * 2], w1 = RV4(G.walls).v[wi * 2 + 1];
-        if (w1.w < 0.5) {
-            vec2 s = w0.xy * G.U, l = w0.zw * G.U - s;
-            float t = clamp(dot(p - s, l) / max(dot(l, l), 1e-10), 0.0, 1.0);
-            vec2 cp = s + l * t, dv = p - cp;
+    vec2 v0 = v, at;
+    for (uint k = a; k < b; k++) {
+        Wall w = wallAt(k);
+        vec2 nrm, cp;
+        bool through = crosses(w, p0, p, at);
+        if (!w.arc) {
+            float t = clamp(dot(p - w.s, w.l) / max(dot(w.l, w.l), 1e-10), 0.0, 1.0);
+            cp = w.s + w.l * t;
+            vec2 dv = p - cp;
             float dist = length(dv);
-            if (dist < tol && dist > 1e-10) {
-                vec2 nrm = dv / dist;
-                p = cp + nrm * tol;
-                float vn = dot(v, nrm);
-                if (vn < 0) v -= 2.0 * vn * nrm;
-                hit = true;
-            }
+            if (through) {
+                nrm = normalize(vec2(-w.l.y, w.l.x));
+                if (dot(p0 - w.s, nrm) <= 0.0) nrm = -nrm;
+            } else if (dist < tol && dist > 1e-10) nrm = dv / dist;
+            else continue;
         } else {
-            vec2 to = p - w0.xy * G.U;
-            float dc = length(to), rad = w0.z * G.U;
-            if (dc < 1e-10 || abs(dc - rad) >= tol) continue;
-            float ang = atan(to.y, to.x);
-            if (ang < w1.x) ang += 6.28318530718;
-            if (ang < w1.x || ang > w1.y) continue;
-            vec2 rd = to / dc;
-            float side = dc < rad ? -1.0 : 1.0;
-            p = w0.xy * G.U + rd * (rad + side * tol);
-            float vr = dot(v, rd);
-            if (vr * side < 0) v -= 2.0 * vr * rd;
-            hit = true;
+            vec2 to = (through ? at : p) - w.s;
+            float dc = length(to);
+            if (dc < 1e-10 || (!through && (abs(dc - w.rad) >= tol || !inArc(w, to, 0.0)))) continue;
+            nrm = to / dc;
+            cp = w.s + nrm * w.rad;
+            if ((through ? length(p0 - w.s) : dc) < w.rad) nrm = -nrm;
         }
+        p = cp + nrm * tol;
+        float vn = dot(v, nrm);
+        if (vn < 0.0) v -= 2.0 * vn * nrm;
+        hit = true;
     }
-    return hit;
+    if (!hit) return false;
+    if (!WRAP) p = clamp(p, vec2(0), G.L.xy * 0.9999999);
+    // Being pushed out of one wall may lead through another (corners, crossings). Where it was is always safe.
+    for (uint k = a; k < b; k++) if (crosses(wallAt(k), p0, p, at)) { p = p0; v = -v0; break; }
+    return true;
+}
+// Follows the path in pieces short enough for the wall grid. Nearly always that is one piece.
+bool sweep(vec2 p, vec2 d, inout vec2 v, out vec2 res) {
+    float len = length(d);
+    int n = clamp(int(ceil(len / G.wallReach)), 1, 256);
+    d *= min(1.0, float(n) * G.wallReach / max(len, 1e-20)) / float(n);
+    for (int i = 0; i < n; i++) {
+        res = p + d;
+        if (collide(p, res, v)) return true;
+        if (WRAP) {
+            vec2 over = floor(res / G.L.xy) * G.L.xy;
+            if (over != vec2(0)) {                          // the same piece again, as seen from the far edge
+                p -= over; res -= over;
+                if (collide(p, res, v)) return true;
+            }
+        }
+        p = res;
+    }
+    return len > float(n) * G.wallReach;                    // cut short: absurdly fast
 }
 #endif
 
@@ -249,8 +306,9 @@ void main() {
 
 #ifndef D3
     if (WALLS) {
-        vec2 p = vec2(np) * INV32 * G.L.xy;
-        if (collide(p, v)) {
+        // The step as a signed distance, so that it is right across a wrapping edge too.
+        vec2 p, d = WRAP ? vec2(ivec2(np - (pi & ~31u))) * INV32 * G.L.xy : (vec2(np) - vec2(pi)) * INV32 * G.L.xy;
+        if (sweep(pw, d, v, p)) {
             vec2 u = p / G.L.xy;
             u = WRAP ? fract(u) : clamp(u, 0.0, 0.9999999);
             np = uvec2(min(u, vec2(0.99999994)) * 4294967296.0) & ~31u;

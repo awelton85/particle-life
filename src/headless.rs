@@ -31,7 +31,8 @@ pub fn params(a: &Args) -> Result<Params, String> {
 pub fn run(a: &Args) -> Result<(), String> {
     let p = params(a)?;
     let mut e = Engine::new(Ctx::new(None)?, p.clone())?;
-    if a.has("--selftest") { return selftest(&mut e); }
+    if a.has("--selftest") { selftest(&mut e)?; return walltest(&mut e, None); }
+    if a.has("--walltest") { return walltest(&mut e, a.get("--config").map(|_| (p.clone(), a.num("--frames", 600), a.num("--every", 40)))); }
     println!("{} | free VRAM {:.1} GB | limit {:.0}M particles", e.c.name, e.c.free_vram() as f64 / 1e9, e.vram_limit() as f64 / 1e6);
     let auto = a.has("--auto");
     if auto { e.start_auto()?; } else { e.reset(p.particles)?; }
@@ -142,4 +143,89 @@ fn selftest(e: &mut Engine) -> Result<(), String> {
             if ok { "PASS" } else { "FAIL" }, d, nb as f64 / n as f64);
     }
     if fail { Err("self-test failed".into()) } else { println!("all passed"); Ok(()) }
+}
+
+/// Follows every particle through every step and counts those whose path crossed the middle of a wall.
+fn walltest(e: &mut Engine, own: Option<(Params, u32, u32)>) -> Result<(), String> {
+    let make = |env: Env, f: &dyn Fn(&mut Params)| { let mut p = Params { seed: 5, density: 6000.0, ..Default::default() }; p.new_matrix(); p.apply_env(env); f(&mut p); p.sanitize(); p };
+    // Everything attracts strongly: dense, fast clumps, the hardest case for a wall.
+    let hot = |p: &mut Params| { p.matrix.iter_mut().enumerate().for_each(|(i, m)| *m = if i % 5 == 0 { -0.6 } else { 0.9 }); p.force *= 2.0; };
+    let cross = |p: &mut Params| { p.user_walls = vec![[0.0, 0.1, 1.7, 0.95], [0.3, 1.0, 1.2, 0.0], [0.004, 0.0, 0.004, 1.0]]; };
+    let mut list = vec![
+        ("funnel", make(Env::Funnel, &|_| {})), ("funnel, hot", make(Env::Funnel, &hot)), ("funnel, hot, thick", make(Env::Funnel, &|p| { hot(p); p.wall_tol = 0.1 })),
+        ("bridge, hot, thin", make(Env::Bridge, &|p| { hot(p); p.wall_tol = 0.002 })), ("maze, hot", make(Env::Maze, &hot)), ("round maze, hot", make(Env::CircularMaze, &hot)),
+        ("divided box, hot", make(Env::MaxwellDaemon, &hot)), ("drawn walls, wrapping, hot", make(Env::Void, &|p| { hot(p); cross(p) })),
+        ("drawn walls, long steps", make(Env::Void, &|p| { cross(p); p.wrap = false; p.dt = 0.1; p.temperature = 5.0; p.wall_tol = 0.005 })),
+    ];
+    let (count, rounds, every) = if let Some((p, r, k)) = &own { (p.particles, *r, (*k).max(1)) } else { (60_000, 400, 4) };
+    if let Some((p, ..)) = own { list = vec![("given settings", p)]; }
+    let mut fail = false;
+    for (name, p) in list {
+        e.set_mode(p.clone());
+        e.sim.auto = Auto::Off;
+        e.reset(count)?;
+        let (mut crossed, mut steps, mut fastest, mut inside) = (0u64, 0u64, 0f64, 0u64);
+        let l = e.sim.world(e.sim.lay.u);
+        let (l, u) = ([l[0] as f64, l[1] as f64], e.sim.lay.u as f64);
+        // Walls as straight pieces in world units
+        let mut pieces: Vec<[f64; 4]> = vec![];
+        for w in p.walls() {
+            let w = w.map(|v| v as f64);
+            if w[7] < 0.5 { pieces.push([w[0] * u, w[1] * u, w[2] * u, w[3] * u]); continue; }
+            let at = |k: i32| { let a = w[4] + (w[5] - w[4]) * k as f64 / 64.0; ((w[0] + w[2] * a.cos()) * u, (w[1] + w[2] * a.sin()) * u) };
+            for k in 0..64 { let (a, b) = (at(k), at(k + 1)); pieces.push([a.0, a.1, b.0, b.1]); }
+        }
+        let t0 = std::time::Instant::now();
+        for k in 0..rounds {
+            if t0.elapsed().as_secs() > 20 { break; }
+            let look = k % every == 0 && e.sim.progress().is_none();
+            let n = e.sim.n as usize;
+            let a = if look { e.wait_idle(); e.read_buf(e.sim.b.pos_a.buf, n * 2)? } else { vec![] };
+            let before = e.sim.steps_total;
+            while e.sim.steps_total == before { e.begin_frame()?; e.record_sim(&Mouse::default()); e.end_frame(None, None)?; }
+            if !look || e.sim.steps_total != before + 1 { continue; }
+            e.wait_idle();
+            let b = e.read_buf(e.sim.b.pos_b.buf, n * 2)?;
+            steps += 1;
+            let check = |i: usize| {
+                if a[i * 2] & 31 == 31 || b[i * 2] & 31 == 31 { return (false, false, 0.0); }
+                let f = |x: u32, k: usize| (x & !31) as f64 / 4294967296.0 * l[k];
+                let (x0, y0) = (f(a[i * 2], 0), f(a[i * 2 + 1], 1));
+                let d = |k: usize| if p.wrap { (b[i * 2 + k] & !31).wrapping_sub(a[i * 2 + k] & !31) as i32 as f64 / 4294967296.0 * l[k] } else { f(b[i * 2 + k], k) - f(a[i * 2 + k], k) };
+                let (dx, dy) = (d(0), d(1));
+                let end = (f(b[i * 2], 0), f(b[i * 2 + 1], 1));
+                let (mut hit, mut near) = (false, false);
+                let r = p.wall_tol as f64;
+                // The path as it leaves its start, and as it arrives, which differ when it wraps round an edge.
+                for (sx, sy) in [(x0, y0), (end.0 - dx, end.1 - dy)] {
+                    for w in &pieces {
+                        if sx.max(sx + dx) < w[0].min(w[2]) - r || sx.min(sx + dx) > w[0].max(w[2]) + r || sy.max(sy + dy) < w[1].min(w[3]) - r || sy.min(sy + dy) > w[1].max(w[3]) + r { continue; }
+                        let (ex, ey) = (w[2] - w[0], w[3] - w[1]);
+                        let side = |x: f64, y: f64| ex * (y - w[1]) - ey * (x - w[0]);
+                        let (s0, s1) = (side(sx, sy), side(sx + dx, sy + dy));
+                        // A particle placed exactly on the line at the start has no side to keep.
+                        if s0 * s1 < 0.0 && s0.abs() > 1e-4 * ex.hypot(ey) {
+                            let t = s0 / (s0 - s1);
+                            let q = ((sx + dx * t - w[0]) * ex + (sy + dy * t - w[1]) * ey) / (ex * ex + ey * ey);
+                            hit |= (0.0..=1.0).contains(&q);
+                        }
+                        let q = (((end.0 - w[0]) * ex + (end.1 - w[1]) * ey) / (ex * ex + ey * ey)).clamp(0.0, 1.0);
+                        near |= (end.0 - w[0] - ex * q).hypot(end.1 - w[1] - ey * q) < r * 0.5;
+                    }
+                }
+                (hit, near, dx.hypot(dy))
+            };
+            let sums = std::thread::scope(|t| {
+                let check = &check;
+                let jobs: Vec<_> = (0..16).map(|j| t.spawn(move || (j * n / 16..(j + 1) * n / 16).map(check).fold((0u64, 0u64, 0f64), |s, x| (s.0 + x.0 as u64, s.1 + x.1 as u64, s.2.max(x.2))))).collect();
+                jobs.into_iter().map(|j| j.join().unwrap()).collect::<Vec<_>>()
+            });
+            for x in sums { crossed += x.0; inside += x.1; fastest = fastest.max(x.2); }
+        }
+        let ok = crossed == 0 && steps > 0;
+        fail |= !ok;
+        println!("{} walls, {name}: {crossed} crossings in {steps} of {} steps, {} particles | longest move {fastest:.3}, thickness {}, {:.3}% inside the drawn wall",
+            if ok { "PASS" } else { "FAIL" }, e.sim.steps_total, e.sim.n, p.wall_tol, inside as f64 * 100.0 / (steps.max(1) * e.sim.n) as f64);
+    }
+    if fail { Err("walls leak".into()) } else { println!("walls hold"); Ok(()) }
 }

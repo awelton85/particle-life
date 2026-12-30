@@ -31,7 +31,7 @@ pub struct Globals {
     pub n: u32, pub seed: u32, pub ntypes: u32, pub first_e: u32,
     pub kill_mod: u32, pub kill_phase: u32, pub kill_count: u32, pub bucket: u32,
     pub e_rate: f32, pub e_thr: f32, pub e_init: f32, pub e_tr: f32,
-    pub e_tr2: f32, pub wall_tol: f32, pub e_frac: f32, pub _p1: f32,
+    pub e_tr2: f32, pub wall_tol: f32, pub e_frac: f32, pub wall_reach: f32,
     pub wall_g: u32, pub wall_count: u32, pub init_mode: u32, pub init_k: u32,
     pub env0: [f32; 4], pub env1: [f32; 4], pub init0: [f32; 4],
     pub vp: [f32; 16],
@@ -207,7 +207,7 @@ impl Sim {
             n: self.n as u32, ntypes: p.types as u32, first_e: reg, kill_mod: 1, seed: self.seed,
             bucket: ((self.n + BUCKETS as u64 - 1) / BUCKETS as u64).max(1) as u32,
             e_rate: p.e_rate * k, e_thr: p.e_threshold, e_init: p.e_init, e_tr: p.e_transfer, e_tr2: p.e_radius.min(self.lay.r).powi(2),
-            wall_tol: p.wall_tol, e_frac: p.food_fraction, wall_g: 0, wall_count: 0,
+            wall_tol: p.wall_tol, e_frac: p.food_fraction, wall_reach: wall_reach(p.wall_tol), wall_g: 0, wall_count: 0,
             init_mode: if p.init == Init::Picture && init_k == 0 { 0 } else { mode }, init_k, init0, env0, env1: [p.rings as f32, 0.0, 0.0, e1w],
             flags: p.wrap as u32,
             ..Default::default()
@@ -217,6 +217,9 @@ impl Sim {
     pub fn step_ms(&self) -> f64 { self.cost[BUCKETS] / self.rate + self.st.finish_ms }
     pub fn progress(&self) -> Option<f32> { self.step.as_ref().map(|s| s.cursor as f32 / s.n.max(1) as f32) }
 }
+
+/// Longest path checked against walls in one go; the wall grid lists everything this close to a cell.
+fn wall_reach(tol: f32) -> f32 { tol.max(0.05) }
 
 impl Engine {
     pub fn new(c: Ctx, p: Params) -> Result<Engine, String> {
@@ -765,7 +768,7 @@ impl Engine {
         let g = 256usize;
         let ax = s.p.aspect;
         let (cw, ch) = (ax / g as f32, 1.0 / g as f32);
-        let margin = (s.p.wall_tol / s.lay.u) * 1.5 + 1e-4;      // slack: the world may shrink before the next rebuild
+        let margin = (s.p.wall_tol + wall_reach(s.p.wall_tol)) / s.lay.u * 1.5 + 1e-4;      // slack: the world may shrink before the next rebuild
         let mut cells: Vec<Vec<u32>> = vec![vec![]; g * g];
         let mut mark = |x0: f32, y0: f32, x1: f32, y1: f32, i: u32| {
             let c = |v: f32, k: f32| ((v / k) as i32).clamp(0, g as i32 - 1) as usize;
@@ -791,10 +794,11 @@ impl Engine {
         b.wall_idx = self.c.buffer((idx.len() * 4) as u64, Heap::Upload)?;
         b.walls.write(0, &w); b.wall_off.write(0, &off); b.wall_idx.write(0, &idx);
         self.wall_n = (w.len() as u32, g as u32, self.sim.lay.u);
+        let tol = self.sim.p.wall_tol;
         // A step in progress keeps pointers to the old buffers.
         let (n, g) = (self.wall_n.0, self.wall_n.1);
         let (a0, a1, a2) = (self.sim.b.walls.addr, self.sim.b.wall_off.addr, self.sim.b.wall_idx.addr);
-        if let Some(st) = &mut self.sim.step { st.g.walls = a0; st.g.wall_off = a1; st.g.wall_idx = a2; st.g.wall_count = n; st.g.wall_g = g; st.spec[3] = (n > 0) as u32; }
+        if let Some(st) = &mut self.sim.step { st.g.walls = a0; st.g.wall_off = a1; st.g.wall_idx = a2; st.g.wall_count = n; st.g.wall_g = g; st.g.wall_tol = tol; st.g.wall_reach = wall_reach(tol); st.spec[3] = (n > 0) as u32; }
         Ok(())
     }
     pub fn set_wall_info(&self, g: &mut Globals) { g.wall_count = self.wall_n.0; g.wall_g = self.wall_n.1; }
